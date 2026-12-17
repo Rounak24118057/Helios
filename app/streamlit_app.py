@@ -1,6 +1,3 @@
-
-"""Interactive Streamlit dashboard for Solar Wind Anomaly Detection & Space Weather Analysis."""
- 
 from __future__ import annotations
  
 import sys
