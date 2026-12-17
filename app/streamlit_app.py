@@ -1,20 +1,22 @@
+Dashboard
+ · PY
 """Interactive Streamlit dashboard for Solar Wind Anomaly Detection & Space Weather Analysis."""
-
+ 
 from __future__ import annotations
-
+ 
 import sys
 from pathlib import Path
-
+ 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-
+ 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
+ 
 from app.solar_system_component import render_solar_system_explorer
 from src.classify import tag_dst_geoeffectiveness
 from src.data_io import PROCESSED_DATA_DIR, load_catalogue, load_processed_omni, load_raw_omni, preprocess_omni
@@ -22,9 +24,57 @@ from src.detect_ml import threshold_from_contamination
 from src.detect_stats import DEFAULT_THRESHOLDS
 from src.features import add_physical_features
 from src.intervals import intervals_to_mask, scores_to_intervals
-
+ 
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-
+ 
+TAB_EXPLORER = "3D Orbit & Time Explorer"
+TAB_BENCHMARKS = "Our Proposed Architecture & Benchmarks"
+TAB_STAGE1 = "Stage 1: Statistics vs. ML Comparison"
+ 
+# Full-screen spinner, visible only while Streamlit is running the script.
+# The 0.3 s delay stops it from flashing on very quick updates.
+LOADING_OVERLAY_CSS = """
+<style>
+.stApp:has([data-testid="stStatusWidget"])::before,
+.stApp:has([data-testid="stStatusWidget"])::after {
+    content: "";
+    position: fixed;
+    z-index: 999999;
+    pointer-events: none;
+    opacity: 0;
+}
+.stApp:has([data-testid="stStatusWidget"])::before {
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    animation: loader-show 0.2s linear 0.3s forwards;
+}
+.stApp:has([data-testid="stStatusWidget"])::after {
+    top: calc(50% - 32px);
+    left: calc(50% - 32px);
+    width: 64px;
+    height: 64px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 6px solid rgba(34, 197, 94, 0.25);
+    border-top-color: #22c55e;
+    animation: loader-show 0.2s linear 0.3s forwards, loader-spin 0.9s linear infinite;
+}
+@keyframes loader-show { to { opacity: 1; } }
+@keyframes loader-spin { to { transform: rotate(360deg); } }
+</style>
+"""
+ 
+ 
+def _on_compare_toggle() -> None:
+    """Jump to the Stage 1 graphs when the comparison is ticked, and back when unticked."""
+    if st.session_state["compare_stat_vs_ml"]:
+        st.session_state["main_tabs"] = TAB_BENCHMARKS
+        st.session_state["stage_tabs"] = TAB_STAGE1
+        st.session_state["scroll_to_tabs"] = st.session_state.get("scroll_count", 0) + 1
+        st.session_state["scroll_count"] = st.session_state["scroll_to_tabs"]
+    else:
+        st.session_state["main_tabs"] = TAB_EXPLORER
+ 
 SCORE_LABELS = {
     "stat_mahalanobis": "Statistical: Robust Mahalanobis (Selected)",
     "stat_rolling_z_max": "Statistical: 27-day Rolling Robust Z",
@@ -38,8 +88,8 @@ SCORE_LABELS = {
     "ml_gmm_score": "ML: Gaussian Mixture (NLL)",
     "ml_ae_score": "ML: MLP Autoencoder (MSE)",
 }
-
-
+ 
+ 
 @st.cache_data(show_spinner=False)
 def load_dashboard_data() -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFrame | None]:
     pq_clean = PROCESSED_DATA_DIR / "omni_hourly_clean.parquet"
@@ -66,8 +116,8 @@ def load_dashboard_data() -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFra
     else:
         catalogue = None
     return df, scores, catalogue
-
-
+ 
+ 
 @st.cache_data(show_spinner=False)
 def build_daily_orbit_summary(
     df: pd.DataFrame,
@@ -82,7 +132,7 @@ def build_daily_orbit_summary(
         daily["mahal_max"] = scores_df["stat_mahalanobis"].resample("1D").max()
     else:
         daily["mahal_max"] = np.nan
-
+ 
     daily["flagged"] = False
     daily["physical_class"] = ""
     if master_cat is not None and not master_cat.empty:
@@ -101,8 +151,8 @@ def build_daily_orbit_summary(
                         best_prio[d] = p_val
                         daily.at[d, "physical_class"] = cls_name
     return daily
-
-
+ 
+ 
 def _build_orbit_payload(
     daily_df: pd.DataFrame,
     master_cat: pd.DataFrame | None,
@@ -115,12 +165,12 @@ def _build_orbit_payload(
     if yr_sub.empty:
         yr = years[0]
         yr_sub = daily_df[daily_df.index.year == yr]
-
+ 
     def _clean(val: object) -> float | None:
         if val is None or pd.isna(val):
             return None
         return round(float(val), 2)
-
+ 
     days_list = []
     date_to_idx: dict[str, int] = {}
     for idx, (ts, row) in enumerate(yr_sub.iterrows()):
@@ -139,7 +189,7 @@ def _build_orbit_payload(
                 "cls": str(row["physical_class"] or ""),
             }
         )
-
+ 
     events_list = []
     if master_cat is not None and not master_cat.empty:
         ev_yr = master_cat[pd.to_datetime(master_cat["start_time"]).dt.year == yr]
@@ -153,7 +203,7 @@ def _build_orbit_payload(
                         "dst": _clean(ev.get("dst_min")),
                     }
                 )
-
+ 
     return {
         "years": years,
         "selected_year": yr,
@@ -161,8 +211,8 @@ def _build_orbit_payload(
         "days": days_list,
         "events": events_list,
     }
-
-
+ 
+ 
 @st.cache_data(show_spinner=False)
 def compute_superposed_epoch_icme(
     df: pd.DataFrame,
@@ -175,7 +225,7 @@ def compute_superposed_epoch_icme(
     """Compute median & IQR superposed-epoch profiles for Actual vs Predicted ICMEs."""
     rel_hours = np.arange(-hours_before, hours_after + 1)
     vars_spec = ["Vsw_kms", "B_nT", "Tp_Texp_ratio", "Dst_nT"]
-
+ 
     def _filter_scope(ts_series: pd.Series) -> pd.Series:
         ts = pd.to_datetime(ts_series).dropna()
         ts = ts[(ts >= df.index.min()) & (ts <= df.index.max())]
@@ -185,7 +235,7 @@ def compute_superposed_epoch_icme(
         elif cycle_scope.startswith("Held-out"):
             ts = ts[ts > cutoff]
         return ts
-
+ 
     def _aggregate_epochs(start_times: pd.Series) -> tuple[dict[str, dict[str, np.ndarray]], int]:
         if start_times.empty:
             return {}, 0
@@ -195,11 +245,11 @@ def compute_superposed_epoch_icme(
         valid_indices = [i for i in valid_indices if i is not None]
         if not valid_indices:
             return {}, 0
-
+ 
         base_idx = np.asarray(valid_indices, dtype=int)[:, None] + rel_hours[None, :]
         in_bounds = (base_idx >= 0) & (base_idx < n_rows)
         safe_idx = np.clip(base_idx, 0, n_rows - 1)
-
+ 
         out_stats: dict[str, dict[str, np.ndarray]] = {}
         for col in vars_spec:
             if col not in df.columns:
@@ -212,7 +262,7 @@ def compute_superposed_epoch_icme(
                 "q75": np.nanpercentile(mat, 75, axis=0),
             }
         return out_stats, len(valid_indices)
-
+ 
     actual_starts = (
         _filter_scope(icme_df["icme_start"])
         if icme_df is not None and not icme_df.empty and "icme_start" in icme_df.columns
@@ -228,12 +278,12 @@ def compute_superposed_epoch_icme(
         pred_starts = _filter_scope(pred_rows["start_time"])
     else:
         pred_starts = pd.Series(dtype="datetime64[ns]")
-
+ 
     actual_stats, n_actual = _aggregate_epochs(actual_starts)
     pred_stats, n_pred = _aggregate_epochs(pred_starts)
     return rel_hours, {"actual": actual_stats, "predicted": pred_stats}, n_actual, n_pred
-
-
+ 
+ 
 def _render_stage1_comparison(fig_dir: Path) -> None:
     """Render Stage 1 Statistics vs. ML benchmark table and comparison plots."""
     comp_path = OUTPUTS_DIR / "method_comparison.csv"
@@ -244,11 +294,11 @@ def _render_stage1_comparison(fig_dir: Path) -> None:
             "Even after tuning Isolation Forest up to match the same alert rate, **Robust Mahalanobis** still detects more real events with higher precision and fewer false alarms."
         )
         st.dataframe(comp_df, use_container_width=True)
-
+ 
     p_ml_vs_m = fig_dir / "05_ml_vs_mahalanobis_comparison.png"
     if p_ml_vs_m.exists():
         st.image(str(p_ml_vs_m), caption="Stage 1 Comparison: Robust Mahalanobis vs Unsupervised ML Models", use_container_width=True)
-
+ 
     c1, c2 = st.columns(2)
     with c1:
         p_jacc = fig_dir / "06_method_jaccard_heatmap.png"
@@ -261,8 +311,8 @@ def _render_stage1_comparison(fig_dir: Path) -> None:
         p_if_s = fig_dir / "05_if_contamination_sensitivity.png"
         if p_if_s.exists():
             st.image(str(p_if_s), caption="Isolation Forest Contamination Sensitivity", use_container_width=True)
-
-
+ 
+ 
 def _render_benchmarks_tab() -> None:
     """Render Our Proposed Architecture, Stage 1/2 comparison tables, and all summary figures."""
     st.subheader("Our Proposed Architecture: Robust Mahalanobis + Logistic Regression")
@@ -270,19 +320,21 @@ def _render_benchmarks_tab() -> None:
         "Comparison across 22 years of hourly solar wind data (1996-2018) showing why Robust Mahalanobis "
         "outperforms unsupervised ML models and why Logistic Regression is used to identify ICMEs."
     )
-
+ 
     fig_dir = OUTPUTS_DIR / "figures"
     tab_s1, tab_s2, tab_s3 = st.tabs(
         [
-            "Stage 1: Statistics vs. ML Comparison",
+            TAB_STAGE1,
             "Stage 2: Logistic Regression Training & Eval",
             "Stage 3 & 4: Event Types, Storms & Case Studies",
-        ]
+        ],
+        key="stage_tabs",
+        on_change="rerun",
     )
-
+ 
     with tab_s1:
         _render_stage1_comparison(fig_dir)
-
+ 
     with tab_s2:
         cv_path = OUTPUTS_DIR / "icme_cv_results.csv"
         test_path = OUTPUTS_DIR / "icme_test_results.csv"
@@ -295,11 +347,11 @@ def _render_benchmarks_tab() -> None:
             if test_path.exists():
                 st.markdown("**Held-Out Cycle 24 Test (2010–2018)** — `logistic_regression` achieves `0.8807` PR-AUC, `0.9342` ROC-AUC, `90.0%` recall")
                 st.dataframe(pd.read_csv(test_path), use_container_width=True)
-
+ 
         p_lr = fig_dir / "05_lr_training_and_eval_curves.png"
         if p_lr.exists():
             st.image(str(p_lr), caption="Stage 2 Logistic Regression: Cycle-23 CV Learning Curve, Cycle-24 PR/ROC Curves & Top Weights", use_container_width=True)
-
+ 
     with tab_s3:
         c1, c2 = st.columns(2)
         with c1:
@@ -313,7 +365,7 @@ def _render_benchmarks_tab() -> None:
             p_box = fig_dir / "08_dst_by_class_boxplot.png"
             if p_box.exists():
                 st.image(str(p_box), caption="Minimum Dst Distribution by Physical Class vs Non-Flagged Baseline (19.4x Storm Enrichment)", use_container_width=True)
-
+ 
         st.markdown("**Strongest Storm Case Studies (ICME, SIR/CIR, Unclassified)**")
         cc1, cc2, cc3 = st.columns(3)
         for col_box, fname, cap in [
@@ -324,8 +376,8 @@ def _render_benchmarks_tab() -> None:
             fp = fig_dir / fname
             if fp.exists():
                 col_box.image(str(fp), caption=cap, use_container_width=True)
-
-
+ 
+ 
 def downsample_for_plot(df_slice: pd.DataFrame, max_points: int = 12000) -> tuple[pd.DataFrame, bool]:
     """Resample long slices for responsive Plotly rendering while preserving peak extremes."""
     if len(df_slice) <= max_points:
@@ -335,8 +387,8 @@ def downsample_for_plot(df_slice: pd.DataFrame, max_points: int = 12000) -> tupl
     numeric_cols = df_slice.select_dtypes(include=[np.number]).columns
     down = df_slice[numeric_cols].resample(f"{step_hours}h").mean()
     return down, True
-
-
+ 
+ 
 def main() -> None:
     st.set_page_config(
         page_title="Solar Wind Anomaly Explorer",
@@ -395,6 +447,7 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
+    st.markdown(LOADING_OVERLAY_CSS, unsafe_allow_html=True)
     st.title("Solar Wind Anomaly Detection")
     st.caption(
         "Interactive view of NASA solar wind data, unusual space-weather events, "
@@ -410,7 +463,7 @@ def main() -> None:
         "  - **HSS (High-Speed Stream):** Sustained fast wind from coronal holes without an ICME signature.\n"
         "  - **Shock-driven / Mixed / Unclassified:** Simultaneous sharp leading-edge jumps across speed, field, density, and temperature (**Shock-driven**), overlapping drivers (**Mixed**), or partial/weak signatures (**Unclassified**)."
     )
-
+ 
     try:
         df, scores_df, master_cat = load_dashboard_data()
     except FileNotFoundError:
@@ -419,15 +472,15 @@ def main() -> None:
             "to generate `data/processed/omni_hourly_clean.parquet`, `outputs/scores.parquet`, and `outputs/anomaly_catalogue.csv`."
         )
         return
-
+ 
     icme_df = load_catalogue("icme", allow_missing=True)
     daily_orbit = build_daily_orbit_summary(df, scores_df, master_cat)
-
+ 
     # Sidebar & Orbital State Sync
     st.sidebar.header("View & Detector Settings")
     min_date = df.index.min().date()
     max_date = df.index.max().date()
-
+ 
     if "orbit_date" not in st.session_state:
         init_dt = pd.Timestamp("2003-11-20").date()
         st.session_state["orbit_date"] = init_dt if min_date <= init_dt <= max_date else min_date
@@ -435,20 +488,28 @@ def main() -> None:
         st.session_state["last_trigger_date"] = None
     if "last_trigger_year" not in st.session_state:
         st.session_state["last_trigger_year"] = None
-
+ 
     tab_explorer, tab_benchmarks = st.tabs(
-        ["3D Orbit & Time Explorer", "Our Proposed Architecture & Benchmarks"]
+        [TAB_EXPLORER, TAB_BENCHMARKS], key="main_tabs", on_change="rerun"
     )
-
+ 
     with tab_benchmarks:
         _render_benchmarks_tab()
-
+        scroll_id = st.session_state.pop("scroll_to_tabs", None)
+        if scroll_id:
+            # The number makes each script unique, so the browser runs it every time.
+            st.html(
+                f"<script>/* {scroll_id} */ setTimeout(() => document.querySelector('.st-key-main_tabs')"
+                "?.scrollIntoView({behavior: 'smooth'}), 300);</script>",
+                unsafe_allow_javascript=True,
+            )
+ 
     with tab_explorer:
         # Render interactive Solar System Orbit Explorer at the top of Tab 1
         sel_ts = pd.Timestamp(st.session_state["orbit_date"])
         orbit_payload = _build_orbit_payload(daily_orbit, master_cat, sel_ts)
         orbit_res = render_solar_system_explorer(orbit_payload, key="helios_solar_system")
-
+ 
         picked_date = getattr(orbit_res, "picked_date", None)
         picked_year = getattr(orbit_res, "picked_year", None)
         if picked_date and picked_date != st.session_state["last_trigger_date"]:
@@ -467,13 +528,13 @@ def main() -> None:
             new_d = max(min_date, min(max_date, new_d))
             st.session_state["orbit_date"] = new_d
             st.rerun()
-
+ 
         nav_mode = st.sidebar.radio(
             "Time Window Mode",
             options=["Follow Earth Orbit", "Custom Date Range"],
             index=0,
         )
-
+ 
         if nav_mode == "Follow Earth Orbit":
             span_choice = st.sidebar.selectbox(
                 "Time Window Around Earth Date",
@@ -489,7 +550,7 @@ def main() -> None:
             if manual_orbit_date != st.session_state["orbit_date"]:
                 st.session_state["orbit_date"] = manual_orbit_date
                 st.rerun()
-
+ 
             focus_ts = pd.Timestamp(st.session_state["orbit_date"])
             if span_choice == "Full Selected Year":
                 start_dt = max(pd.Timestamp(min_date), pd.Timestamp(year=focus_ts.year, month=1, day=1))
@@ -516,36 +577,41 @@ def main() -> None:
                 start_dt = pd.Timestamp(default_start)
                 end_dt = pd.Timestamp(default_end) + pd.Timedelta(hours=23)
             focus_ts = pd.Timestamp(st.session_state["orbit_date"])
-
+ 
         if start_dt > end_dt:
             st.error("Start date must be on or before end date.")
             return
-
+ 
         view_mode = st.sidebar.radio(
             "Event Source",
             options=["Our Architecture", "Other Models"],
             index=0 if master_cat is not None else 1,
         )
-
-        compare_stat_vs_ml = st.sidebar.checkbox("Statistics vs ML Comparison", value=False)
+ 
+        compare_stat_vs_ml = st.sidebar.checkbox(
+            "Statistics vs ML Comparison",
+            value=False,
+            key="compare_stat_vs_ml",
+            on_change=_on_compare_toggle,
+        )
         show_tp_bz = st.sidebar.checkbox("Show Temperature (Tp) & Magnetic Bz", value=True)
-
+ 
         df_win = df.loc[start_dt:end_dt]
         primary_intervals = pd.DataFrame()
         comp_intervals = pd.DataFrame()
         primary_mask = pd.Series(False, index=df_win.index)
-
+ 
         if view_mode == "Our Architecture" and master_cat is not None:
             win_mask = (master_cat["end_time"] >= start_dt) & (master_cat["start_time"] <= end_dt)
             primary_intervals = master_cat.loc[win_mask].copy()
-
+ 
             if "physical_class" in primary_intervals.columns:
                 all_classes = sorted(primary_intervals["physical_class"].dropna().unique().tolist())
                 chosen_classes = st.sidebar.multiselect(
                     "Filter Event Types", options=all_classes, default=all_classes
                 )
                 primary_intervals = primary_intervals[primary_intervals["physical_class"].isin(chosen_classes)]
-
+ 
             primary_mask = intervals_to_mask(df_win.index, primary_intervals)
             if compare_stat_vs_ml:
                 if "found_by_stats" in primary_intervals.columns:
@@ -568,7 +634,7 @@ def main() -> None:
             if scores_df is None:
                 st.warning("`outputs/scores.parquet` not found. Run `python run_pipeline.py` to compute hourly scores.")
                 return
-
+ 
             avail_cols = [c for c in SCORE_LABELS if c in scores_df.columns]
             primary_col = st.sidebar.selectbox(
                 "Primary Detector",
@@ -576,7 +642,7 @@ def main() -> None:
                 format_func=lambda c: SCORE_LABELS.get(c, c),
                 index=avail_cols.index("stat_mahalanobis") if "stat_mahalanobis" in avail_cols else 0,
             )
-
+ 
             train_mask = df.index <= pd.Timestamp("2009-12-31 23:59:59")
             if primary_col.startswith("stat_"):
                 short_key = primary_col.replace("stat_", "").replace("_max", "")
@@ -595,10 +661,10 @@ def main() -> None:
                 hi_thresh, lo_thresh = threshold_from_contamination(
                     scores_df[primary_col], train_mask=train_mask, contamination=contam, low_contamination=min(0.20, contam * 1.6)
                 )
-
+ 
             max_gap = st.sidebar.slider("Gap Bridging (hours)", min_value=0, max_value=6, value=2)
             min_dur = st.sidebar.slider("Minimum Duration (hours)", min_value=1, max_value=24, value=4)
-
+ 
             win_scores = scores_df.loc[start_dt:end_dt, primary_col]
             primary_intervals, primary_mask = scores_to_intervals(
                 df_win,
@@ -610,7 +676,7 @@ def main() -> None:
                 method_name=primary_col,
             )
             primary_intervals = tag_dst_geoeffectiveness(primary_intervals, df)
-
+ 
             if compare_stat_vs_ml:
                 comp_col = st.sidebar.selectbox(
                     "Comparison Detector",
@@ -634,7 +700,7 @@ def main() -> None:
                     min_duration_hours=min_dur,
                     method_name=comp_col,
                 )
-
+ 
         # Top KPI summary metrics
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Hours Shown", f"{len(df_win):,}")
@@ -645,12 +711,12 @@ def main() -> None:
             k4.metric("Storms (Dst <= -50 nT)", f"{geo_cnt} / {len(primary_intervals)}")
         else:
             k4.metric("Strongest Storm (Min Dst)", f"{df_win['Dst_nT'].min():.0f} nT" if df_win["Dst_nT"].notna().any() else "N/A")
-
+ 
         # Build aligned multi-panel Plotly figure
         plot_df, was_downsampled = downsample_for_plot(df_win)
         if was_downsampled:
             st.info(f"Showing resampled view ({len(plot_df):,} points) for responsiveness; zoom into a shorter date range for full 1-hour resolution.")
-
+ 
         panels = [
             ("Vsw_kms", "Speed Vsw (km/s)", "#02bfe7"),
             ("Np_cm3", "Density Np (cm^-3)", "#4ade80"),
@@ -664,7 +730,7 @@ def main() -> None:
                 ]
             )
         panels.append(("Dst_nT", "Earth Storm Index Dst (nT)", "#f64137"))
-
+ 
         fig = make_subplots(
             rows=len(panels),
             cols=1,
@@ -672,7 +738,7 @@ def main() -> None:
             vertical_spacing=0.03,
             subplot_titles=[p[1] for p in panels],
         )
-
+ 
         for r_idx, (col, title, color) in enumerate(panels, start=1):
             if col not in plot_df.columns:
                 continue
@@ -702,7 +768,7 @@ def main() -> None:
                     row=r_idx,
                     col=1,
                 )
-
+ 
         # Storm thresholds on Dst panel & Earth Orbital Marker + clear legend entries
         dst_row = len(panels)
         fig.add_hline(y=-50, line_dash="dash", line_color="#fbbf24", row=dst_row, col=1)
@@ -723,7 +789,7 @@ def main() -> None:
             ),
             row=dst_row, col=1,
         )
-
+ 
         if start_dt <= focus_ts <= end_dt:
             fig.add_vline(
                 x=focus_ts + pd.Timedelta(hours=12),
@@ -741,7 +807,7 @@ def main() -> None:
                 ),
                 row=1, col=1,
             )
-
+ 
         if not primary_intervals.empty:
             for _, iv in primary_intervals.head(150).iterrows():
                 fig.add_vrect(
@@ -760,7 +826,7 @@ def main() -> None:
                 ),
                 row=1, col=1,
             )
-
+ 
         if compare_stat_vs_ml and not comp_intervals.empty:
             for _, iv in comp_intervals.head(150).iterrows():
                 fig.add_vrect(
@@ -781,7 +847,7 @@ def main() -> None:
                 ),
                 row=1, col=1,
             )
-
+ 
         fig.update_layout(
             height=190 * len(panels),
             margin=dict(l=45, r=20, t=75, b=35),
@@ -804,13 +870,13 @@ def main() -> None:
         fig.update_xaxes(gridcolor="rgba(255, 255, 255, 0.12)", zerolinecolor="rgba(255, 255, 255, 0.2)")
         fig.update_yaxes(gridcolor="rgba(255, 255, 255, 0.12)", zerolinecolor="rgba(255, 255, 255, 0.2)")
         st.plotly_chart(fig, use_container_width=True)
-
+ 
         # Show Stage 1 Statistics vs ML comparison plots directly when checkbox is enabled
         if compare_stat_vs_ml:
             st.divider()
             st.subheader("Statistics vs. ML Comparison (Stage 1)")
             _render_stage1_comparison(OUTPUTS_DIR / "figures")
-
+ 
         # Superposed Epoch Analysis: Actual vs Predicted ICMEs in 1 unified graph
         st.subheader("Superposed Epoch Analysis: Actual vs. Predicted ICMEs")
         sea_col1, sea_col2 = st.columns([2, 1])
@@ -826,7 +892,7 @@ def main() -> None:
                 index=0,
                 key="sea_scope_select",
             )
-
+ 
         rel_h, sea_data, n_actual_icme, n_pred_icme = compute_superposed_epoch_icme(
             df, icme_df, master_cat, cycle_scope=sea_scope
         )
@@ -849,7 +915,7 @@ def main() -> None:
             for r_i, (col, _) in enumerate(sea_specs, start=1):
                 act = sea_data["actual"].get(col)
                 prd = sea_data["predicted"].get(col)
-
+ 
                 if act is not None:
                     sea_fig.add_trace(
                         go.Scatter(
@@ -876,7 +942,7 @@ def main() -> None:
                         row=r_i,
                         col=1,
                     )
-
+ 
                 if prd is not None:
                     sea_fig.add_trace(
                         go.Scatter(
@@ -903,7 +969,7 @@ def main() -> None:
                         row=r_i,
                         col=1,
                     )
-
+ 
                 if col == "Tp_Texp_ratio":
                     sea_fig.add_hline(y=0.5, line_dash="dot", line_color="#aeb0b5", row=r_i, col=1)
                     sea_fig.add_trace(
@@ -924,7 +990,7 @@ def main() -> None:
                         ),
                         row=r_i, col=1,
                     )
-
+ 
             sea_fig.add_vline(x=0, line_dash="dash", line_color="#02bfe7", line_width=1.5, row="all", col=1)
             sea_fig.add_trace(
                 go.Scatter(
@@ -956,7 +1022,7 @@ def main() -> None:
                 ),
             )
             st.plotly_chart(sea_fig, use_container_width=True)
-
+ 
         # Summary Table & CSV Download
         st.subheader("Detected Anomalous Intervals Summary")
         display_cols = [
@@ -982,7 +1048,7 @@ def main() -> None:
             ]
             if c in primary_intervals.columns
         ]
-
+ 
         if primary_intervals.empty:
             st.info("No anomalous intervals fall within the selected window and filter settings.")
         else:
@@ -994,7 +1060,7 @@ def main() -> None:
                 file_name="solar_wind_anomalous_intervals.csv",
                 mime="text/csv",
             )
-
-
+ 
+ 
 if __name__ == "__main__":
     main()
