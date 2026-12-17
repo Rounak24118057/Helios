@@ -1,0 +1,4 @@
+n_samples,n_positive,pr_auc,roc_auc,precision,recall,f1,tn,fp,fn,tp,model,split
+425,150,0.8807,0.9342,0.7068,0.9,0.7918,219,56,15,135,logistic_regression,held_out_test
+425,150,0.8732,0.9314,0.75,0.88,0.8098,231,44,18,132,random_forest,held_out_test
+425,150,0.8596,0.9276,0.7633,0.86,0.8088,235,40,21,129,gradient_boosting,held_out_test

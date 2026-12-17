@@ -1,0 +1,4 @@
+n_samples,n_positive,pr_auc,roc_auc,precision,recall,f1,tn,fp,fn,tp,model,split
+625,218,0.9142,0.9427,0.7306,0.9083,0.8098,334,73,20,198,logistic_regression,time_series_cv
+625,218,0.9028,0.94,0.7778,0.867,0.82,353,54,29,189,random_forest,time_series_cv
+625,218,0.8798,0.927,0.7671,0.8761,0.818,349,58,27,191,gradient_boosting,time_series_cv

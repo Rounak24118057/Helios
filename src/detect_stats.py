@@ -8,7 +8,13 @@ import numpy as np
 import pandas as pd
 from sklearn.covariance import LedoitWolf, MinCovDet
 
-from src.intervals import scores_to_intervals
+from src.intervals import (
+    bridge_short_gaps,
+    extract_interval_bounds,
+    hysteresis_mask,
+    intervals_to_mask,
+    scores_to_intervals,
+)
 
 MAD_TO_SIGMA = 1.482602218505602
 IQR_TO_SIGMA = 1.3489795003921634
@@ -175,13 +181,20 @@ def compute_stat_scores(
     train_mask: pd.Series | None = None,
     rolling_window_hours: int = 27 * 24,
     causal_rolling: bool = False,
+    methods: tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
-    """Compute the full suite of single-parameter and multivariate statistical anomaly scores."""
+    """Compute statistical anomaly scores (optionally restricted to selected methods)."""
     core_cols = [c for c in DEFAULT_CORE_COLS if c in df.columns]
     if not core_cols:
         raise ValueError("DataFrame missing core solar wind columns.")
 
+    selected = set(methods) if methods is not None else set(METHOD_SCORE_COL)
     scores: dict[str, pd.Series] = {}
+
+    need_global = "global_z" in selected
+    need_robust = "robust_z" in selected
+    need_rolling = "rolling_z" in selected
+    need_tukey = "tukey" in selected
 
     global_parts: list[pd.Series] = []
     robust_parts: list[pd.Series] = []
@@ -190,43 +203,86 @@ def compute_stat_scores(
 
     for col in core_cols:
         short = col.replace("_kms", "").replace("_nT", "").replace("_GSM", "").replace("log10_", "")
-        gz = global_zscore(df[col], train_mask=train_mask)
-        rz = robust_zscore(df[col], train_mask=train_mask)
-        rlz = rolling_robust_zscore(
-            df[col],
-            window_hours=rolling_window_hours,
-            causal=causal_rolling,
-        )
-        tk = tukey_iqr_score(df[col], train_mask=train_mask)
+        if need_global:
+            global_parts.append(global_zscore(df[col], train_mask=train_mask))
+        if need_robust:
+            rz = robust_zscore(df[col], train_mask=train_mask)
+            scores[f"robz_{short}"] = rz
+            robust_parts.append(rz)
+        if need_rolling:
+            rlz = rolling_robust_zscore(
+                df[col],
+                window_hours=rolling_window_hours,
+                causal=causal_rolling,
+            )
+            scores[f"rollz_{short}"] = rlz
+            rolling_parts.append(rlz)
+        if need_tukey:
+            tukey_parts.append(tukey_iqr_score(df[col], train_mask=train_mask))
 
-        scores[f"robz_{short}"] = rz
-        scores[f"rollz_{short}"] = rlz
-        global_parts.append(gz)
-        robust_parts.append(rz)
-        rolling_parts.append(rlz)
-        tukey_parts.append(tk)
+    if need_global:
+        scores["stat_global_z_max"] = pd.concat(global_parts, axis=1).max(axis=1)
+    if need_robust:
+        scores["stat_robust_z_max"] = pd.concat(robust_parts, axis=1).max(axis=1)
+    if need_rolling:
+        rolling_frame = pd.concat(rolling_parts, axis=1)
+        scores["stat_rolling_z_max"] = rolling_frame.max(axis=1)
+        scores["stat_n_params_gt3"] = (rolling_frame >= 3.0).sum(axis=1).astype(float)
+    if need_tukey:
+        scores["stat_tukey_max"] = pd.concat(tukey_parts, axis=1).max(axis=1)
 
-    scores["stat_global_z_max"] = pd.concat(global_parts, axis=1).max(axis=1)
-    scores["stat_robust_z_max"] = pd.concat(robust_parts, axis=1).max(axis=1)
-    rolling_frame = pd.concat(rolling_parts, axis=1)
-    scores["stat_rolling_z_max"] = rolling_frame.max(axis=1)
-    scores["stat_n_params_gt3"] = (rolling_frame >= 3.0).sum(axis=1).astype(float)
-    scores["stat_tukey_max"] = pd.concat(tukey_parts, axis=1).max(axis=1)
-
-    if {"abs_dV_dt", "abs_dB_dt", "abs_dNp_dt"}.issubset(df.columns):
+    if "rate_of_change" in selected and {"abs_dV_dt", "abs_dB_dt", "abs_dNp_dt"}.issubset(df.columns):
         scores["stat_rate_of_change"] = rate_of_change_score(df, train_mask=train_mask)
 
-    if "Bz_GSM_nT" in df.columns:
+    if "bz_south" in selected and "Bz_GSM_nT" in df.columns:
         scores["stat_bz_south"] = sustained_negative_bz_score(df)
 
-    scores["stat_mahalanobis"] = mahalanobis_distance(
-        df,
-        feature_cols=core_cols,
-        robust=True,
-        train_mask=train_mask,
-    )
+    if "mahalanobis" in selected:
+        scores["stat_mahalanobis"] = mahalanobis_distance(
+            df,
+            feature_cols=core_cols,
+            robust=True,
+            train_mask=train_mask,
+        )
 
     return pd.DataFrame(scores, index=df.index)
+
+
+def calibrate_threshold_to_target_rate(
+    scores: pd.Series,
+    target_pct: float,
+    low_to_high_ratio: float = 2.2 / 3.2,
+    max_gap_hours: int = 2,
+    min_duration_hours: int = 4,
+    n_iter: int = 26,
+) -> tuple[float, float, float]:
+    """Calibrate (high_thresh, low_thresh) via fast bisection so interval-flagged % matches target_pct."""
+    valid = scores.dropna()
+    if valid.empty:
+        raise ValueError("Cannot calibrate threshold on empty score series.")
+
+    lo_b = float(np.nanquantile(valid, 0.50))
+    hi_b = float(np.nanquantile(valid, 0.995))
+
+    def _flagged_pct(hi_t: float) -> float:
+        lo_t = hi_t * low_to_high_ratio
+        hyst = hysteresis_mask(scores, high_thresh=hi_t, low_thresh=lo_t)
+        bridged = bridge_short_gaps(hyst, max_gap_hours=max_gap_hours)
+        bounds = extract_interval_bounds(bridged, min_duration_hours=min_duration_hours)
+        mask = intervals_to_mask(scores.index, bounds)
+        return 100.0 * float(mask.mean())
+
+    for _ in range(n_iter):
+        mid = 0.5 * (lo_b + hi_b)
+        if _flagged_pct(mid) > target_pct:
+            lo_b = mid
+        else:
+            hi_b = mid
+
+    best_hi = 0.5 * (lo_b + hi_b)
+    best_lo = best_hi * low_to_high_ratio
+    achieved_pct = _flagged_pct(best_hi)
+    return best_hi, best_lo, achieved_pct
 
 
 DEFAULT_THRESHOLDS: dict[str, tuple[float, float]] = {

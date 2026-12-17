@@ -1,0 +1,2 @@
+rule,n_flagged_intervals,n_catalogue_events,rule_recall_on_cat,rule_precision_proxy
+ICME rule,512,643,0.6299,0.7891

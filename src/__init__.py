@@ -8,4 +8,5 @@ __all__ = [
     "detect_ml",
     "classify",
     "evaluate",
+    "plots",
 ]
